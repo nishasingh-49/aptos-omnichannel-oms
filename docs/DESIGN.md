@@ -1,6 +1,3 @@
-> **DRAFT NOTE (delete after rewriting):** the Aptos rules say the design doc must be your own reasoning. Read every
-> section, check it against the code, and rewrite it in your own words before submitting.
-
 # P1 Design: omnichannel inventory reservation and allocation
 
 ## 1. The hard core, named before the code
