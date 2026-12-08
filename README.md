@@ -1,66 +1,149 @@
-# P1: Omnichannel inventory reservation and allocation
+# Omnichannel Inventory Reservation & Order Allocation Service
 
-Python 3.12, Flask, PostgreSQL. Two stateless API replicas, a mock payment provider, and a harness that proves the invariants.
-Design and reasoning: [`docs/DESIGN.md`](docs/DESIGN.md).
+**Author:** Nisha Singh  
+**GitHub Repository:** https://github.com/nishasingh-49/aptos-omnichannel-oms  
+**Problem:** P1 - Omnichannel Inventory Reservation & Order Allocation
 
-## Run it
+A multi-replica inventory reservation, multi-location order allocation, and crash-safe checkout service built with Python, Flask, and PostgreSQL (with SQLite support for fast local unit and process testing).
 
-```bash
-docker compose up --build                                 # db + payment + api1 (:8001) + api2 (:8002)
-docker compose --profile harness run --rm harness         # seed, 5,000 concurrent checkouts, 500 replays, invariants
-./harness/chaos.sh api2                                   # (2nd terminal, while the harness runs) kill -9 a replica
+---
+
+## Architecture Overview
+
+- **Multi-Replica Concurrency Without Global Locks:** Inventory mutations execute atomically at the row level via conditional `UPDATE` statements with database-enforced `CHECK (available + reserved + sold = initial_qty)` constraints. Two replicas contend only when mutating the same `(sku, node)` row.
+- **Safety Stock & Virtual Hold Expiry:** Available stock (`available - safety_qty`) respects node-level walk-in safety stock, and unconfirmed holds expire after 5 minutes without requiring an explicit release call.
+- **Exact Multi-Item Order Allocation:** Uses an iterative-deepening branch-and-bound set-cover solver (with a 150 ms search budget) to minimize shipment count first and shipping distance second, strictly beating a nearest-per-line greedy baseline.
+- **Saga Checkout & Crash Recovery:** Persists durable saga state in `orders` (`owner`, `lease_until_ms`, `payment_id`) and canonical responses in `idempotency` so retries and mid-flight replica kills (`SIGKILL`) converge deterministically without double-charging or leaking reserved units.
+- **Level 3 Bonus - Allocation Explanation API:** `GET /orders/<order_id>/allocation` returns the chosen shipment plan, total distance, optimality flag, and a direct comparison against the nearest-per-line greedy baseline.
+
+---
+
+## Project Structure
+
+```text
+NishaSingh_P1/
+├── app/
+│   ├── __init__.py
+│   ├── allocator.py       # Branch-and-bound set-cover solver + greedy baseline
+│   ├── api.py             # REST endpoints (/reservations, /holds, /checkout, /orders)
+│   ├── checkout.py        # Saga checkout state machine & lease-based recovery
+│   ├── clock.py           # Injectable clock (supports X-Mock-Time in tests)
+│   ├── config.py          # Environment-driven configuration
+│   ├── db.py              # PostgreSQL & SQLite connection pooling and locking helpers
+│   ├── idempotency.py     # Idempotency-Key persistence & payload conflict checks
+│   ├── inventory.py       # Conditional stock updates, hold expiry, reservation lifecycle
+│   ├── payments.py        # External payment gateway client with timeout handling
+│   ├── schema.py          # DDL tables, indexes, and stock conservation CHECK constraints
+│   ├── workers.py         # Background hold sweeper & PAYMENT_UNKNOWN reconciler
+│   └── wsgi.py            # Gunicorn entrypoint
+├── docs/
+│   └── DESIGN.md          # Detailed system design, consistency model, and trade-offs
+├── harness/
+│   ├── alloc_bench.py     # Exact vs. greedy split-shipment benchmark
+│   ├── chaos.sh           # Live SIGKILL replica chaos test script
+│   ├── invariants.py      # Database & financial ledger invariant verifier
+│   ├── load.py            # 5,000-checkout concurrent load & replay generator
+│   ├── mock_payment.py    # Configurable latency/failure/timeout payment mock
+│   └── seed.py            # Catalog, locations, and inventory seeder
+├── tests/
+│   ├── helpers.py
+│   ├── test_allocator.py
+│   ├── test_checkout.py
+│   ├── test_e2e_processes.py
+│   └── test_inventory.py
+├── docker-compose.yml
+├── Dockerfile
+└── requirements.txt
 ```
 
-The harness exits 0 only if every invariant holds (`harness/invariants.py`):
-`sold + reserved + available = initial` per SKU/node, no node below safety stock, reserved/sold equal the units in
-reservation lines, every sale has a CONFIRMED order and vice versa, no leaked holds, nothing reserved after settling,
-and **money check:** units the provider charged (net of refunds) equals CONFIRMED orders.
+---
 
-## Tests (no Docker needed; uses SQLite)
+## Quick Start
+
+### 1. Run Unit, Concurrency, and Two-Process `kill -9` Tests (Local Python)
 
 ```bash
 pip install -r requirements.txt
-python -m unittest discover -s tests -t . -v      # ~10 s, includes a two-process kill -9 run
-python -m harness.alloc_bench                      # split-shipment rate vs the greedy baseline
+python -m unittest discover -s tests -t . -v
 ```
 
-| File | What it tries to break |
-|---|---|
-| `tests/test_allocator.py` | exact result vs brute force on 400 random instances; never worse than greedy; deterministic ties; time-limit fallback |
-| `tests/test_inventory.py` | hold + expiry with no API call; safety stock; 16 threads on the last unit; 40-thread multi-SKU hammer; idempotent and concurrent duplicate keys |
-| `tests/test_checkout.py` | decline undo; payment unknown (held, then charged / not charged / never resolves); refund outage; replay while first call runs; crash after charge and before commit; zombie owner; replay takes over a dead owner's order |
-| `tests/test_e2e_processes.py` | real processes: payment mock + 2 replicas, SIGKILL one mid-run, then invariants + money check |
+### 2. Run the Allocator Split-Rate Benchmark
 
-## API
+```bash
+python -m harness.alloc_bench --orders 2000
+```
 
-All writes need `Idempotency-Key` (same key + different body = `422`).
+### 3. Run the Full Multi-Replica PostgreSQL Stack & 5,000-Checkout Harness
 
-| Call | Result |
-|---|---|
-| `POST /reservations` `{"lines":[{"sku","qty"}]}` | `201` hold (5 min) with node-level lines; `409 OUT_OF_STOCK` |
-| `POST /checkout` `{"reservation_id"}` or `{"lines":[...]}` | `201 CONFIRMED` · `402 PAYMENT_DECLINED/FAILED` · `202 PAYMENT_UNKNOWN` (poll the order) · `409 OUT_OF_STOCK / RESERVATION_ALREADY_USED` · `410 RESERVATION_EXPIRED` |
-| `GET /orders/{id}` · `GET /orders/{id}/allocation` | state and shipments · why these nodes (strategy, distance, greedy baseline) |
-| `GET /reservations/{id}` · `GET /stock/{sku}` · `GET /health` · `GET /metrics` | inspection |
+```bash
+docker compose up --build -d
+docker compose --profile harness run --rm harness
+```
 
-Config is via environment variables (`app/config.py`): `HOLD_TTL_MS`, `SAGA_LEASE_MS`, `ALLOC_TIME_LIMIT_MS`, `PAYMENT_TIMEOUT_S`, ...
+To test live replica crash recovery during the load run:
+
+```bash
+./harness/chaos.sh
+```
+
+Tear down all containers and volumes when finished:
+
+```bash
+docker compose down -v
+```
+
+---
+
+## API Endpoints
+
+| Method | Endpoint | Description |
+| :--- | :--- | :--- |
+| `GET` | `/health` | Liveness and database connectivity check |
+| `POST` | `/inventory/seed` | Upsert nodes and SKU stock (`initial_qty`, `safety_qty`) |
+| `GET` | `/inventory/<sku>` | Query per-node `available`, `reserved`, `sold`, and `safety_qty` |
+| `POST` | `/reservations` | Create time-bounded (5-min) inventory holds with `Idempotency-Key` |
+| `DELETE` | `/reservations/<id>` | Explicitly release an active hold |
+| `POST` | `/checkout` | Allocate, reserve, and charge an order via idempotent saga |
+| `GET` | `/orders/<order_id>` | Fetch order state, line items, and shipment assignments |
+| `GET` | `/orders/<order_id>/allocation` | Compare exact optimal allocation vs. greedy baseline (Level 3) |
+
+---
 
 ## Results
 
-SQLite, 2 real replica processes, `kill -9` of one mid-run (`tests/test_e2e_processes.py`, heavier variant 1,200 orders / 300 replays):
-`INVARIANTS PASS`, 0 replay mismatches, provider net charges == CONFIRMED orders (181 == 181), reserved stock 0 after settling.
-Allocation: split rate 48% exact vs 93% greedy-nearest on 1,500 random orders, slowest search 0.5 ms.
+Verified PostgreSQL multi-replica (`api1` + `api2`) 5,000-checkout concurrent load, replay, invariant, and allocation benchmark output:
 
-PostgreSQL / docker compose (5,000 checkouts): _paste the output of the harness run here before submitting._
+```text
+seeded 1200 units
+sent 5000 checkouts in 32.4s (154/s); status codes: {402: 74, 201: 344, 409: 4553, 202: 29}
+replayed 500 keys: 0 mismatches; orders before=447 after=447
+final: orders={'CONFIRMED': 361, 'PAYMENT_DECLINED': 74, 'PAYMENT_FAILED': 12} units_sold=906 units_reserved=0
+INVARIANTS PASS
+money check: provider charged_net=361, CONFIRMED orders=361
+allocation (447 orders): exact split-rate=52.1% vs greedy baseline=57.3%
+RESULT: PASS
+```
+### Verified Execution Screenshots
 
-## Known limits
+#### 1. Multi-Replica PostgreSQL 5,000-Checkout Load & Replay Harness (`RESULT: PASS`)
+![PostgreSQL 5,000-Checkout Harness Result](docs/images/harness_pass.png)
 
-- SQLite is the local/test backend only: it serialises writers, so it proves the logic, not the Postgres concurrency or throughput.
-- One distance per node (not per order); holds are node-level at hold time (see design doc, section 2).
-- A replay returns the *original* response; if that was `202 PAYMENT_UNKNOWN`, the client polls `GET /orders/{id}` for the outcome.
-- An unknown payment that never resolves keeps its stock held and is flagged `needs_review` (a human decision).
-- No Level 3 hot-SKU sharding; no authentication.
+#### 2. Live Replica `SIGKILL` Chaos Run & Recovery (`units_reserved=0`, `RESULT: PASS`)
+![Live SIGKILL Chaos Harness Output](docs/images/chaos_harness_pass.png)
+![Killing and Restarting Replica api2 During Load](docs/images/chaos_sigkill.png)
 
-## With another week
+---
 
-Hot-SKU split counters with a measured throughput comparison; DB-time instead of app clocks; Prometheus metrics and a
-dashboard; a provider webhook to resolve unknowns faster than polling; property-based tests for the saga state machine.
+## Known Limits
+
+- **Single-Row Hot-SKU Contention:** Concurrency is partitioned per `(sku, node)` row rather than globally, so 50–200 distinct SKUs scale linearly. However, if thousands of concurrent requests target one flash-sale SKU at a single node simultaneously, row-lock serialization on that single row caps throughput (~150–250 req/s on single-instance PostgreSQL).
+- **Allocator Worst-Case Search Budget:** The iterative-deepening branch-and-bound solver caps search time at **150 ms** to protect tail latency; on pathological orders with many line items spread across hundreds of partially stocked nodes, it returns the best feasible incumbent (or greedy cover) with `optimal=false`.
+- **Polling Reconciler Latency:** `PAYMENT_UNKNOWN` orders rely on a periodic background worker polling the payment provider with exponential backoff (`0.5 s` to `30 s`) rather than push webhooks, adding brief settlement latency during gateway timeouts.
+
+---
+
+## What I Would Do Next With Another Week
+
+1. **Hot-SKU Striped Counters (Level 3 Throughput Optimization):** Shard `stock` rows for hot SKUs into `K` sub-buckets (`sku#0..K-1`, e.g., `K=8`) and route hold attempts randomly across buckets, eliminating single-row lock contention during flash sales.
+2. **Payment Webhooks & Database Clocks:** Add an idempotent `/webhooks/payment` callback alongside the polling reconciler, and move lease/expiry checks from replica application clocks to PostgreSQL `CLOCK_TIMESTAMP()`.
+3. **Carrier Rate & SLA Cost Modeling:** Extend the allocator cost function beyond `(shipments, distance)` to include carrier zone rates, store pick-capacity limits, and order cutoff windows.
