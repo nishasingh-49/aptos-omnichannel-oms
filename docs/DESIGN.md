@@ -21,13 +21,37 @@
 ## 3. Components
 
 ```
- client ──> API replica 1 ─┐                       ┌─> Payment provider (mock: 15% decline, 5% timeout)
- client ──> API replica 2 ─┤   (stateless Flask)   │
-                           ├─ inventory.py  (hold / release / consume / expire; conditional UPDATEs)
-                           ├─ allocator.py  (pure: exact B&B, greedy fallback)
-                           ├─ checkout.py   (saga; state in the orders row; lease-based recovery)
-                           ├─ workers.py    (sweeper: expire holds, recovery: resume orders), on EVERY replica
-                           └──────────────> PostgreSQL  (the only shared state)
+                       +-----------------------------------+
+                       |      Clients / Load Harness       |
+                       |   (HTTP + Idempotency-Key header) |
+                       +-----------------+-----------------+
+                                         |
+                         +---------------+---------------+
+                         |                               |
+                         v                               v
+         +-------------------------------+-------------------------------+
+         |         API Replica 1         |         API Replica 2         |
+         |   (Stateless Flask/Gunicorn)  |   (Stateless Flask/Gunicorn)  |
+         +-------------------------------+-------------------------------+
+         |  • api.py       (REST routes & Idempotency-Key enforcement)   |
+         |  • allocator.py (Iterative-deepening B&B set-cover solver)    |
+         |  • inventory.py (Per-row CAS UPDATEs & safety-stock checks)   |
+         |  • checkout.py  (Durable saga engine & lease takeover)        |
+         |  • workers.py   (Hold sweeper + PAYMENT_UNKNOWN reconciler)   |
+         +---------------+-------------------------------+---------------+
+                         |                               |
+          (Row-Level CAS & Lease Claims)   (Idempotent Charge / Lookup)
+                         |                               |
+                         v                               v
+         +-------------------------------+-------------------------------+
+         |         PostgreSQL 16         |       Payment Provider        |
+         |   (Single Source of Truth)    |     (External HTTP Mock)      |
+         +-------------------------------+-------------------------------+
+         | • stock (CHECK a+r+s=init)    | • Keyed by stable payment_id  |
+         | • reservations (5-min TTL)    | • 15% decline (402)           |
+         | • orders (saga state + lease) | • 5% timeout (PAYMENT_UNKNOWN)|
+         | • idempotency (cached reply)  | • Final CHARGED / NOT_CHARGED |
+         +-------------------------------+-------------------------------+
 ```
 
 ## 4. Data model
@@ -59,6 +83,24 @@ Timeout → state `PAYMENT_UNKNOWN`; stock stays reserved, order not confirmed; 
 0.5 s … 30 s) asks the provider: CHARGED → continue to commit; NOT_CHARGED → release and `PAYMENT_FAILED`; still PENDING →
 ask again. After 40 attempts the order is flagged `needs_review` and keeps holding stock (a human decides). We never
 release stock on a guess: releasing while the provider may still charge sells the same unit twice and charges for nothing.
+
+```mermaid
+stateDiagram-v2
+    [*] --> HELD: POST /reservations (5m TTL)
+    HELD --> EXPIRED: 5m elapsed (Sweeper CAS)
+    HELD --> CONFIRMED: POST /checkout (Reserve + Lease)
+
+    CONFIRMED --> PAID: Charge 200 OK
+    CONFIRMED --> PAYMENT_DECLINED: Charge 402 (Release stock)
+    CONFIRMED --> PAYMENT_UNKNOWN: Timeout -> HTTP 202
+
+    PAYMENT_UNKNOWN --> PAID: Reconciler polls -> CHARGED
+    PAYMENT_UNKNOWN --> PAYMENT_FAILED: Reconciler polls -> NOT_CHARGED (Release)
+    PAYMENT_UNKNOWN --> needs_review: >40 attempts (Hold kept)
+
+    PAID --> CONSUMED: Atomic commit (reserved -> sold)
+    PAID --> COMPENSATING: Commit impossible (Idempotent refund)
+```
 
 ## 7. Allocation (set cover)
 
