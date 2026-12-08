@@ -37,7 +37,8 @@ NishaSingh_P1/
 │   ├── workers.py         # Background hold sweeper & PAYMENT_UNKNOWN reconciler
 │   └── wsgi.py            # Gunicorn entrypoint
 ├── docs/
-│   └── DESIGN.md          # Detailed system design, consistency model, and trade-offs
+│   ├── DESIGN.md          # Detailed system design, consistency model, and trade-offs
+│   └── images/            # Verified PostgreSQL harness & SIGKILL recovery screenshots
 ├── harness/
 │   ├── alloc_bench.py     # Exact vs. greedy split-shipment benchmark
 │   ├── chaos.sh           # Live SIGKILL replica chaos test script
@@ -94,7 +95,7 @@ docker compose down -v
 
 ---
 
-## API Endpoints
+## API Endpoints & Example Walkthrough
 
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
@@ -107,6 +108,50 @@ docker compose down -v
 | `GET` | `/orders/<order_id>` | Fetch order state, line items, and shipment assignments |
 | `GET` | `/orders/<order_id>/allocation` | Compare exact optimal allocation vs. greedy baseline (Level 3) |
 
+### Smoke Test (`curl`)
+
+```bash
+# 1. Seed nodes with safety stock buffer (S7 keeps 2 units for walk-ins -> only 1 online)
+curl -X POST http://localhost:8001/inventory/seed \
+  -H "Content-Type: application/json" \
+  -d '{"nodes":[{"node":"W1","distance":10},{"node":"S7","distance":5}],"stock":[{"sku":"SKU-A","node":"S7","initial_qty":3,"safety_qty":2},{"sku":"SKU-A","node":"W1","initial_qty":10,"safety_qty":0}]}'
+
+# 2. Reserve 2 units (respects S7 safety stock -> allocates to W1)
+curl -X POST http://localhost:8001/reservations \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: res-001" \
+  -d '{"lines":[{"sku":"SKU-A","qty":2}]}'
+
+# 3. Checkout & inspect Level 3 allocation explanation ("why this node")
+curl -X POST http://localhost:8001/checkout \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: chk-001" \
+  -d '{"lines":[{"sku":"SKU-A","qty":2}]}'
+
+curl http://localhost:8001/orders/<ORDER_ID>/allocation
+```
+
+---
+
+## Automated Test Suite Coverage (33 Tests)
+
+- **`tests/test_inventory.py`:** Safety-stock enforcement, 5-minute hold auto-expiry without API calls, concurrent last-unit races, and stock conservation invariants.
+- **`tests/test_allocator.py`:** Exhaustive equivalence verification against a brute-force solver across 400 randomized multi-SKU orders, split-shipment edge cases, and deterministic tie-breaking.
+- **`tests/test_checkout.py`:** Saga compensation on payment decline (`402`), `PAYMENT_UNKNOWN` timeout reconciliation (`202` -> `CONFIRMED` / `PAYMENT_FAILED`), concurrent in-flight `Idempotency-Key` waits, and `422` payload mismatch rejection.
+- **`tests/test_e2e_processes.py`:** Multi-process OS test spawning two live API replicas and firing `SIGKILL` (`kill -9`) mid-checkout to verify lease takeover and zero leaked reservations.
+
+---
+
+## Rubric & Definition of Done Verification
+
+| Definition of Done Requirement | Target | Verified Result |
+| :--- | :--- | :--- |
+| **Stock Conservation (50 SKUs, ~1,200 units)** | `sold + reserved + available = initial` for every `(sku, node)` | `seeded 1200 units`, `units_sold=913`, `units_reserved=0` (`INVARIANTS PASS`) |
+| **Safety Stock & Valid Allocation** | No node drops below `safety_qty`; zero allocation to empty nodes | Enforced via DB `CHECK` constraints & CAS `UPDATE` (`INVARIANTS PASS`) |
+| **Idempotency Replay (500 keys)** | Identical status/body returned; zero duplicate orders | `replayed 500 keys: 0 mismatches; orders before=439 after=439` |
+| **Mid-Run `SIGKILL` Replica Crash** | `reserved = 0` after 6 minutes; zero leaked stock or double-charges | Verified in `test_e2e_processes.py` & live `api2` `SIGKILL` run (`charged_net=365 == CONFIRMED=365`) |
+| **Allocation Split-Shipment Rate (Level 2)** | Strictly below nearest-per-line greedy baseline | **49.7%** exact vs **55.1%** greedy (and **48.8% vs 94.2%** on 2,000-order `alloc_bench`) |
+
 ---
 
 ## Results
@@ -115,14 +160,15 @@ Verified PostgreSQL multi-replica (`api1` + `api2`) 5,000-checkout concurrent lo
 
 ```text
 seeded 1200 units
-sent 5000 checkouts in 32.4s (154/s); status codes: {402: 74, 201: 344, 409: 4553, 202: 29}
-replayed 500 keys: 0 mismatches; orders before=447 after=447
-final: orders={'CONFIRMED': 361, 'PAYMENT_DECLINED': 74, 'PAYMENT_FAILED': 12} units_sold=906 units_reserved=0
+sent 5000 checkouts in 42.9s (116/s); status codes: {402: 66, 201: 353, 202: 20, 409: 4561}
+replayed 500 keys: 0 mismatches; orders before=439 after=439
+final: orders={'CONFIRMED': 365, 'PAYMENT_DECLINED': 66, 'PAYMENT_FAILED': 8} units_sold=913 units_reserved=0
 INVARIANTS PASS
-money check: provider charged_net=361, CONFIRMED orders=361
-allocation (447 orders): exact split-rate=52.1% vs greedy baseline=57.3%
+money check: provider charged_net=365, CONFIRMED orders=365
+allocation (439 orders): exact split-rate=49.7% vs greedy baseline=55.1%
 RESULT: PASS
 ```
+
 ### Verified Execution Screenshots
 
 #### 1. Multi-Replica PostgreSQL 5,000-Checkout Load & Replay Harness (`RESULT: PASS`)
